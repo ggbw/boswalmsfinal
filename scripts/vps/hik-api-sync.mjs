@@ -161,6 +161,45 @@ function utcToBotswanaLocal(utcIsoString) {
   return { punch_date: date, punch_time: time, punch_at: `${date}T${time}${TZ_OFFSET}`, weekday }
 }
 
+// A punch is timed by the device clock at the swipe (deviceTime): when the
+// person actually swiped, and the time Hik-Connect's Transaction list shows.
+//
+// recordTime is only when the Hik-Connect cloud RECEIVED the punch. A device
+// that loses its connection stores punches and uploads them in one batch on
+// reconnect, all with the upload moment as recordTime. Timing by recordTime
+// then shows everyone who swiped during the outage as arriving at the moment
+// the connection came back: clock-ins from 07:19-07:54 all stored as 10:38.
+//
+// Only the WALL CLOCK of deviceTime is read, as Botswana time. Its offset is
+// unreliable: a device set to +08:00 still shows local time, which puts its
+// occurTime 6 h off.
+//
+// Since the device clock is trusted, a wrong device clock goes straight into
+// attendance, as it does in Hik-Connect. The gap to recordTime is reported so
+// the clock can be fixed. A device clock AHEAD of the cloud is always a clock
+// fault, because a punch cannot arrive before it happens.
+//
+// Switching the time source changes punch_at for punches already stored, so the
+// (device_serial, employee_id, punch_at) key no longer recognises a re-fetched
+// punch. The database skips a record whose recordGuid it already holds
+// (migration 20261207000001), which keeps re-fetches duplicate-free.
+const LATE_UPLOAD_MS = 5 * 60_000
+const CLOCK_AHEAD_MS = 5 * 60_000
+
+function punchMoment(record) {
+  const wall = String(record.deviceTime ?? '').match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})/)
+  const swiped = wall ? Date.parse(`${wall[1]}${TZ_OFFSET}`) : NaN
+  if (isNaN(swiped)) return { iso: record.recordTime || record.occurTime, late: false, aheadMs: 0 }
+
+  const received = Date.parse(record.recordTime ?? '')
+  const gap = isNaN(received) ? 0 : received - swiped
+  return {
+    iso: new Date(swiped).toISOString(),
+    late: gap > LATE_UPLOAD_MS,
+    aheadMs: gap < -CLOCK_AHEAD_MS ? -gap : 0,
+  }
+}
+
 // ─── Token: cache-then-refresh (per account) ───────────────────────────────
 async function getToken(account) {
   const cachePath = tokenCachePath(account.name)
@@ -283,8 +322,9 @@ function mapRecord(record, deviceMap) {
     return { skip: true, reason: `missing personCode — ${nm}` }
   }
 
-  const t = utcToBotswanaLocal(record.recordTime || record.occurTime)
-  if (!t) return { skip: true, reason: `bad timestamp: recordTime=${record.recordTime} occurTime=${record.occurTime}` }
+  const moment = punchMoment(record)
+  const t = utcToBotswanaLocal(moment.iso)
+  if (!t) return { skip: true, reason: `bad timestamp: recordTime=${record.recordTime} deviceTime=${record.deviceTime}` }
 
   const firstName = base.firstName || null
   const lastName = base.lastName && base.lastName !== '--' ? base.lastName : null
@@ -292,6 +332,8 @@ function mapRecord(record, deviceMap) {
 
   return {
     skip: false,
+    late: moment.late,
+    aheadMs: moment.aheadMs,
     payload: {
       device_serial: deviceEntry.serial,
       device_name: deviceEntry.name,
@@ -360,14 +402,27 @@ async function processAccount(account, startDate, endDate) {
 
   const payloads = []
   const skips = {}
+  const lateByDevice = {}
+  const aheadByDevice = {}
   for (const r of records) {
     const mapped = mapRecord(r, deviceMap)
     if (mapped.skip) skips[mapped.reason] = (skips[mapped.reason] ?? 0) + 1
-    else payloads.push(mapped.payload)
+    else {
+      payloads.push(mapped.payload)
+      const device = mapped.payload.device_name
+      if (mapped.late) lateByDevice[device] = (lateByDevice[device] ?? 0) + 1
+      if (mapped.aheadMs) aheadByDevice[device] = Math.max(aheadByDevice[device] ?? 0, mapped.aheadMs)
+    }
   }
   log(`[${account.name}] Got ${records.length} from API; mapped ${payloads.length}; skipped ${records.length - payloads.length}`)
   for (const [reason, count] of Object.entries(skips)) {
     log(`  [${account.name}] skip reason: ${reason}: ${count}`)
+  }
+  for (const [device, count] of Object.entries(lateByDevice)) {
+    log(`  [${account.name}] ${device}: ${count} punch(es) uploaded more than 5 min late (device was offline)`)
+  }
+  for (const [device, ms] of Object.entries(aheadByDevice)) {
+    err(`  [${account.name}] WARNING ${device}: device clock is up to ${Math.round(ms / 60_000)} min AHEAD of Hik-Connect; punches are stored with the device time, so fix the clock on the device`)
   }
 
   if (dryRun) {

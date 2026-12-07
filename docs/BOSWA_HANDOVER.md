@@ -255,12 +255,24 @@ Known Dunlop failure modes to watch for (same codebase, so the same fixes apply)
 
 ## 14. Timezone note
 
-The OpenAPI device list reports a `timeZone` code (Boswa shows `tz=46`). This is only the
-device's configured zone label — the agent always converts from the UTC `recordTime` field
-using a fixed +02:00 (Botswana, no DST), so the `tz` code does **not** affect stored punch
-times. Confirmed correct at setup: `recordTime 2026-07-03T03:56:51Z` → stored
-`05:56:51+02:00`, matching the portal. No action unless punch times look shifted, in which
-case check the device clock on-site.
+Each Hik-Connect record carries two times: `deviceTime`, the device clock when the person
+swiped (what the portal's Transaction list shows), and `recordTime`, when the cloud received
+the punch. Since 7 Dec 2026 the agent stores the wall clock of `deviceTime`, read as
+Botswana time (+02:00, no DST). It ignores the offset label, so the device's `tz` code does
+**not** affect stored punch times.
+
+Before 7 Dec the agent stored `recordTime`. That breaks when a device loses its connection:
+it uploads its stored punches in one batch on reconnect, and every punch then shows the
+reconnect time. Punches stored before 7 Dec keep `recordTime`, which is seconds from the
+device time. A full check of Boswa's records from July onwards found no late uploads, so none
+needed correcting.
+
+**The device clock must be right**, because it is now stored as is. Keep daylight saving
+off and the time zone at GMT+02:00 on the device. The agent logs a `WARNING ... device clock
+is N min AHEAD` line in `/var/log/hik-api-boswa.log` when the clock runs ahead.
+
+Migration `20261207000001_attendance_skip_known_hik_record.sql` stops a re-fetch or
+backfill from storing a punch twice under its old and new time. Apply it on boswa-live.
 
 ---
 
