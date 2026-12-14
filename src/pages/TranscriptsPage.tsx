@@ -5,7 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { categorizeModuleAssessments, computeStudentModuleMark } from "@/lib/moduleMark";
 import { flagSuperseded } from "@/lib/transcriptAttempts";
 import {
-  letterGrade,
+  standingBucket,
   gradeScaleDisplay,
   activeScale,
   getScale,
@@ -255,7 +255,12 @@ async function buildPassedModules(db: any, student: any): Promise<PassedModule[]
       name: mod?.name || "(module no longer listed)",
       code: mod?.code || x.moduleId,
       mark,
-      grade: letterGrade(mark, scaleKey),
+      // Grade column shows the academic STANDING WORD (Distinction / Merit /
+      // Credit / Pass / Fail) on BOTH scales, matching the Certificate overall
+      // grade. Boswa asked for "distinction/merit style" instead of the raw
+      // letters (A/B/C/D on Diploma, D/M/C/P on Certificate). standingBucket
+      // normalises to one clean word on either scale.
+      grade: standingBucket(mark, scaleKey),
       // Credits come from the programme curriculum (per programme + module);
       // the same module can carry different credits on different programmes.
       // Falls back to 10 until the `credits` column is present on
