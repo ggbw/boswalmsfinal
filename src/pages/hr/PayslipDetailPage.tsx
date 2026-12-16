@@ -7,7 +7,7 @@ import { BASIC_COMPONENT_CODE, computePayslip, fmtMoney, type PayLine } from '@/
 import { fmtCurrency, fmtDate } from '@/lib/hr/leaveUtils';
 import { calcSeveranceBenefit, splitSeverance } from '@/lib/hr/severanceBenefit';
 import { supabase } from '@/integrations/supabase/client';
-import { nextPayslipReference, type Payslip, type PayslipBreakdownLine } from '@/hooks/hr/usePayslips';
+import { nextPayslipReference, claimPayslipReference, type Payslip, type PayslipBreakdownLine } from '@/hooks/hr/usePayslips';
 import WorkedDaysTab from '@/components/hr/payslip/WorkedDaysTab';
 import DetailsTab from '@/components/hr/payslip/DetailsTab';
 import SalaryComputationTab from '@/components/hr/payslip/SalaryComputationTab';
@@ -202,8 +202,12 @@ export default function PayslipDetailPage() {
       description: l.description, code: l.code, amount: l.amount, isTaxable: l.isTaxable,
     }));
 
+    // A new payslip claims its own reference now — the number shown when the
+    // form opened may have been taken by another payslip since.
+    const reference = form.id ? form.reference : await claimPayslipReference();
+
     const payload = {
-      reference: form.reference,
+      reference,
       employee_id: form.employee_id,
       period_from: form.period_from,
       period_to: form.period_to,
@@ -220,12 +224,18 @@ export default function PayslipDetailPage() {
       notes: form.notes.trim() || null,
     };
 
-    const { data, error } = form.id
+    let { data, error } = form.id
       ? await supabase.from('payslips').update(payload as never).eq('id', form.id).select('id').single()
       : await supabase.from('payslips').insert(payload as never).select('id').single();
+    // Taken a moment ago by someone else: claim the next number once.
+    if (!form.id && error?.code === '23505') {
+      payload.reference = await claimPayslipReference();
+      ({ data, error } = await supabase.from('payslips').insert(payload as never).select('id').single());
+    }
     setSaving(false);
     if (error) { toast(error.message, 'error'); return; }
-    toast(form.id ? 'Payslip updated' : 'Payslip created', 'success');
+    if (!form.id) setForm((f) => ({ ...f, reference: payload.reference }));
+    toast(form.id ? 'Payslip updated' : `Payslip ${payload.reference} created`, 'success');
     if (data?.id && !form.id) navigate('hr-payslip-detail', { payslipId: data.id as string });
   };
 

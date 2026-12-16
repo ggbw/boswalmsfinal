@@ -2993,6 +2993,8 @@ export type Database = {
       active_contract_employee_ids: { Args: never; Returns: string[] }
       next_employee_code: { Args: never; Returns: string }
       peek_employee_code: { Args: never; Returns: string }
+      next_payslip_reference: { Args: never; Returns: string }
+      peek_payslip_reference: { Args: never; Returns: string }
       sync_class_period: {
         Args: { _class_id: string }
         Returns: { semester: number; year: number }[]

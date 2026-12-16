@@ -5,7 +5,7 @@ import { useEmployees } from '@/hooks/hr/useEmployees';
 import { BASIC_COMPONENT_CODE, computePayslip, fmtMoney, type PayLine } from '@/lib/hr/payrollEngine';
 import { fmtCurrency } from '@/lib/hr/leaveUtils';
 import { supabase } from '@/integrations/supabase/client';
-import { nextPayslipReference, type PayslipBreakdownLine } from '@/hooks/hr/usePayslips';
+import { claimPayslipReference, type PayslipBreakdownLine } from '@/hooks/hr/usePayslips';
 
 const monthRange = () => {
   const today = new Date();
@@ -190,7 +190,9 @@ export default function PayslipBatchPage() {
           out.push({ employee: e.employee_name, error: 'No active contract found' });
           continue;
         }
-        const reference = await nextPayslipReference();
+        // Each payslip in the batch claims its own number from the database
+        // counter, so no two payslips share a reference.
+        const reference = await claimPayslipReference();
         const c = computePayslip(snap.wage, snap.earnings, snap.deductions, [], 0, 0);
         const earningsBreakdown: PayslipBreakdownLine[] = c.allEarnings.map((l) => ({
           description: l.description, code: l.code, amount: l.amount, isTaxable: l.isTaxable,

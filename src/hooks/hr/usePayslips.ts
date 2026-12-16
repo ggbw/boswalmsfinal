@@ -68,16 +68,40 @@ export function usePayslips(opts?: { employeeId?: string }) {
   return { payslips, loading, error, refetch };
 }
 
+/**
+ * Highest PAY/ number among the payslips this user can read, plus one. Only a
+ * fallback for when the database counter is not installed. It used to take the
+ * most recently CREATED payslip instead — and a payslip with no created_at sorts
+ * first, so every new payslip got the same number (PAY/0070).
+ */
+async function browserNextReference(): Promise<string> {
+  let max = 0;
+  for (let from = 0; from < 200_000; from += 1000) {
+    const { data, error } = await supabase.from('payslips').select('id,reference')
+      .order('id', { ascending: true }).range(from, from + 999);
+    if (error) return `PAY/${String(Date.now()).slice(-6)}`;
+    for (const r of (data ?? []) as Array<{ reference: string | null }>) {
+      const m = /^PAY[/ -]?0*(\d+)$/.exec((r.reference || '').trim().toUpperCase());
+      if (m && Number(m[1]) > max) max = Number(m[1]);
+    }
+    if (!data || data.length < 1000) break;
+  }
+  return `PAY/${String(max + 1).padStart(4, '0')}`;
+}
+
+/** The reference the next payslip will get — shown on a new payslip; not used up. */
 export async function nextPayslipReference(): Promise<string> {
-  const { data } = await supabase
-    .from('payslips')
-    .select('reference')
-    .order('created_at', { ascending: false })
-    .limit(1);
-  const last = (data?.[0]?.reference as string | undefined) ?? null;
-  if (!last) return 'PAY/0001';
-  const m = /PAY\/(\d+)/.exec(last);
-  if (!m) return `PAY/${String(Date.now()).slice(-4)}`;
-  const n = Number(m[1]) + 1;
-  return `PAY/${String(n).padStart(4, '0')}`;
+  const { data, error } = await supabase.rpc('peek_payslip_reference' as never);
+  if (!error && typeof data === 'string' && data) return data;
+  return browserNextReference();
+}
+
+/**
+ * Claim a payslip reference at the moment of saving. The database counter only
+ * goes up, so each payslip — including every one in a batch — gets its own number.
+ */
+export async function claimPayslipReference(): Promise<string> {
+  const { data, error } = await supabase.rpc('next_payslip_reference' as never);
+  if (!error && typeof data === 'string' && data) return data;
+  return browserNextReference();
 }
