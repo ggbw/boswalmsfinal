@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useApp } from '@/context/AppContext';
-import { useEmployees, nextEmployeeCode, type Employee } from '@/hooks/hr/useEmployees';
+import { useEmployees, nextEmployeeCode, claimEmployeeCode, employeeCodeTaken, type Employee } from '@/hooks/hr/useEmployees';
 import { useUserRole } from '@/hooks/hr/useUserRole';
 import { supabase } from '@/integrations/supabase/client';
 
@@ -81,6 +81,9 @@ export default function EmployeeFormPage() {
 
   const [form, setForm] = useState<FormState>(empty);
   const [saving, setSaving] = useState(false);
+  // The code suggested when the form opened. If it is still in the box at save
+  // time, a fresh code is claimed from the database counter instead.
+  const [suggestedCode, setSuggestedCode] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Array<{ id: string; name: string }>>([]);
 
   useEffect(() => {
@@ -92,7 +95,9 @@ export default function EmployeeFormPage() {
     setForm(empty);
     let active = true;
     void nextEmployeeCode().then((code) => {
-      if (active) setForm((f) => (f.employee_code ? f : { ...f, employee_code: code }));
+      if (!active) return;
+      setSuggestedCode(code);
+      setForm((f) => (f.employee_code ? f : { ...f, employee_code: code }));
     });
     return () => { active = false; };
   }, [existing]);
@@ -119,13 +124,33 @@ export default function EmployeeFormPage() {
 
   const handleSave = async () => {
     if (!form.employee_name.trim()) { toast('Employee name is required', 'error'); return; }
-    if (!form.employee_code.trim()) { toast('Employee code is required', 'error'); return; }
+    if (!form.employee_code.trim() && mode !== 'create') { toast('Employee code is required', 'error'); return; }
 
     setSaving(true);
+
+    // A NEW employee always gets a new reference number. If the suggested code
+    // is still in the box, claim a fresh one now from the database counter —
+    // it may have moved on since the form opened, and it never re-issues the
+    // number of an employee who was deleted.
+    let code = form.employee_code.trim().toUpperCase();
+    if (mode === 'create') {
+      if (!code || !suggestedCode || code === suggestedCode.trim().toUpperCase()) {
+        code = await claimEmployeeCode();
+      } else if (await employeeCodeTaken(code)) {
+        setSaving(false);
+        toast(`Employee code ${code} already belongs to another employee. Clear the box to get a new code automatically.`, 'error');
+        return;
+      }
+    } else if (await employeeCodeTaken(code, employeeId)) {
+      setSaving(false);
+      toast(`Employee code ${code} already belongs to another employee.`, 'error');
+      return;
+    }
+
     const payload = {
       employee_name: form.employee_name.trim(),
       job_title: form.job_title.trim() || null,
-      employee_code: form.employee_code.trim().toUpperCase(),
+      employee_code: code,
       department: form.department.trim() || null,
       hr_department_id: form.hr_department_id || null,
       branch_name: form.branch_name.trim() || null,
@@ -164,10 +189,16 @@ export default function EmployeeFormPage() {
     };
 
     if (mode === 'create') {
-      const { error } = await supabase.from('employees').insert(payload);
+      let { error } = await supabase.from('employees').insert(payload);
+      // Someone else saved with the same code a moment ago: claim another once.
+      const wasAuto = !form.employee_code.trim() || !suggestedCode || form.employee_code.trim().toUpperCase() === suggestedCode.trim().toUpperCase();
+      if (error?.code === '23505' && wasAuto) {
+        payload.employee_code = await claimEmployeeCode();
+        ({ error } = await supabase.from('employees').insert(payload));
+      }
       setSaving(false);
       if (error) { surfaceError(error, 'create'); return; }
-      toast('Employee created', 'success');
+      toast(`Employee created with code ${payload.employee_code}`, 'success');
     } else {
       if (!employeeId) { setSaving(false); toast('Missing employee id', 'error'); return; }
       const { error } = await supabase.from('employees').update(payload).eq('id', employeeId);
@@ -205,8 +236,15 @@ export default function EmployeeFormPage() {
             <input className="form-input" value={form.employee_name} onChange={(e) => update('employee_name', e.target.value)} />
           </div>
           <div className="form-group">
-            <label>Employee Code *</label>
-            <input className="form-input" value={form.employee_code} onChange={(e) => update('employee_code', e.target.value)} />
+            <label>Employee Code {mode === 'create' ? '' : '*'}</label>
+            <input className="form-input" value={form.employee_code} data-testid="employee-code"
+              placeholder={mode === 'create' ? 'Assigned automatically' : ''}
+              onChange={(e) => update('employee_code', e.target.value)} />
+            {mode === 'create' && (
+              <div style={{ fontSize: 11, color: 'var(--text2)', marginTop: 4 }}>
+                A new number is issued when you save. Leave it as shown, or type your own code.
+              </div>
+            )}
             {mode === 'create' && (
               <div style={{ fontSize: 10, color: 'var(--text3)', marginTop: 4 }}>
                 Auto-generated · must be unique · you can change it before saving

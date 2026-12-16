@@ -36,38 +36,56 @@ export interface UseEmployeesResult {
   refetch: () => Promise<void>;
 }
 
-// Generates the next employee_code by inspecting all existing codes
-// that match `EMP-NNNN` and returning EMP-(max+1). Defensive:
-//   * If the SELECT errors (RLS broken, network, table missing),
-//     returns a timestamp-suffix code so we never collide with
-//     hidden rows the unique constraint can still see.
-//   * If existing codes don't match EMP-NNNN, also use a timestamp
-//     suffix to avoid colliding with non-standard legacy codes.
-export async function nextEmployeeCode(): Promise<string> {
-  const { data, error } = await supabase
-    .from('employees')
-    .select('employee_code')
-    .ilike('employee_code', 'EMP-%');
-  // If we can't read existing codes, fall back to a timestamp-based
-  // code that's astronomically unlikely to collide. The user can
-  // still edit it before saving.
-  if (error) {
-    return `EMP-${String(Date.now()).slice(-6)}`;
-  }
-  const rows = (data ?? []) as Array<{ employee_code: string }>;
+/** Number in a code shaped like EMP-0042 / EMP0042 / emp-0042 (spaces ignored). */
+function codeNumber(code: string): number | null {
+  const m = /^EMP[- ]?0*(\d+)$/.exec((code || '').trim().toUpperCase());
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Highest code number visible to this user + 1. Used only when the database
+ * counter (peek/next_employee_code) has not been installed. It cannot see
+ * employees hidden from this user or numbers of deleted employees, which is
+ * why the database counter exists.
+ */
+async function browserNextCode(): Promise<string> {
+  const { data, error } = await supabase.from('employees').select('employee_code');
+  if (error) return `EMP-${String(Date.now()).slice(-6)}`;
   let max = 0;
-  for (const r of rows) {
-    const m = /^EMP-(\d+)$/i.exec(r.employee_code);
-    if (m) {
-      const n = Number(m[1]);
-      if (Number.isFinite(n) && n > max) max = n;
-    }
-  }
-  if (max === 0 && rows.length > 0) {
-    // Existing codes don't match EMP-NNNN format — use a timestamp suffix
-    return `EMP-${String(Date.now()).slice(-6)}`;
+  for (const r of (data ?? []) as Array<{ employee_code: string }>) {
+    const n = codeNumber(r.employee_code);
+    if (n !== null && n > max) max = n;
   }
   return `EMP-${String(max + 1).padStart(4, '0')}`;
+}
+
+/**
+ * The code the next new employee will get — shown in the form when it opens.
+ * Does not use the number up (see claimEmployeeCode).
+ */
+export async function nextEmployeeCode(): Promise<string> {
+  const { data, error } = await supabase.rpc('peek_employee_code' as never);
+  if (!error && typeof data === 'string' && data) return data;
+  return browserNextCode();
+}
+
+/**
+ * Claim a new employee code at the moment of saving. The database counter
+ * only ever goes up, so a number is never handed out twice — not even the
+ * number of an employee who has since been deleted.
+ */
+export async function claimEmployeeCode(): Promise<string> {
+  const { data, error } = await supabase.rpc('next_employee_code' as never);
+  if (!error && typeof data === 'string' && data) return data;
+  return browserNextCode();
+}
+
+/** True when another employee already has this code (case and spaces ignored). */
+export async function employeeCodeTaken(code: string, exceptId?: string): Promise<boolean> {
+  const { data } = await supabase.from('employees').select('id, employee_code').ilike('employee_code', `%${code.trim().replace(/[%_]/g, '')}%`);
+  const want = code.trim().toUpperCase();
+  return ((data ?? []) as Array<{ id: string; employee_code: string }>)
+    .some(r => r.id !== exceptId && (r.employee_code || '').trim().toUpperCase() === want);
 }
 
 export function useEmployees(): UseEmployeesResult {
